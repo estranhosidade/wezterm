@@ -39,13 +39,16 @@ then the files can be copied from `bin/x64/Release` to this location.
 ## Updating the binaries
 
 **From GitHub releases** (recommended): run
-`./assets/windows/conhost/update-fetch.sh` to download the latest
-signed release binaries from microsoft/terminal.
+`./assets/windows/conhost/update-fetch.sh` to download the pinned stable
+microsoft/terminal release (`v1.25.3131.0`). The script requires GitHub's
+SHA-256 asset digests, verifies both downloads before extraction, checks all
+three files are x64 PE images, and verifies the proxy DLL contains the expected
+Release COM CLSID. To update, pass an explicitly reviewed stable release tag.
 
 **From source**: run `./assets/windows/conhost/update-build.ps1` on a
-Windows host with Visual Studio 2022 (VCTools workload, VC.Tools.x86.x64,
+Windows host with Visual Studio 2022+ (VCTools workload, VC.Tools.x86.x64,
 Windows11SDK.26100, VC.ATL). The script clones microsoft/terminal at the
-pinned tag, restores NuGet packages, and builds the 3 target projects
+pinned tag (`v1.25.3131.0` by default), restores NuGet packages, and builds the 3 target projects
 with `WindowsTerminalBranding=Release` so that `OpenConsoleProxy.dll`
 embeds the correct CLSID.
 
