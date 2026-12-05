@@ -63,32 +63,29 @@ impl TermHostChild {
     ///
     /// `session_handle` must be a valid process handle with at least
     /// `SYNCHRONIZE` access. See struct doc for the lifetime split.
-    pub unsafe fn from_raw(session_handle: HANDLE, client_pid: Option<u32>) -> Self {
+    pub unsafe fn from_raw(
+        session_handle: HANDLE,
+        client_pid: Option<u32>,
+    ) -> io::Result<Self> {
         if session_handle.is_null() {
-            // Preserve original silent-null behavior; the PID still
-            // allows `kill()` to try to terminate the client.
-            return Self {
-                session_handle: Mutex::new(None),
-                killer_handle: Mutex::new(client_pid.and_then(open_terminate_handle)),
-                client_pid,
-            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ConPTY session server handle is null",
+            ));
         }
-        let owned = match dup_handle(session_handle) {
-            Some(raw) => Some(unsafe { FileOwnedHandle::from_raw_handle(raw) }),
-            None => {
-                log::warn!(
-                    "dup_handle failed for pid {:?}; try_wait/wait will fail",
-                    client_pid
-                );
-                None
-            }
-        };
+
+        // The server handle keeps the PTY pane alive after the initial
+        // client exits. If we cannot retain our own handle, fail the
+        // handoff rather than creating a pane that can never be reaped.
+        let raw = dup_handle(session_handle).ok_or_else(io::Error::last_os_error)?;
+        let owned = unsafe { FileOwnedHandle::from_raw_handle(raw) };
         let killer = client_pid.and_then(open_terminate_handle);
-        Self {
-            session_handle: Mutex::new(owned),
+
+        Ok(Self {
+            session_handle: Mutex::new(Some(owned)),
             killer_handle: Mutex::new(killer),
             client_pid,
-        }
+        })
     }
 }
 
@@ -248,7 +245,8 @@ mod tests {
 
         let client_pid = Some(client.id());
         let server_handle = AsRawHandle::as_raw_handle(&server) as HANDLE;
-        let mut child = unsafe { TermHostChild::from_raw(server_handle, client_pid) };
+        let mut child = unsafe { TermHostChild::from_raw(server_handle, client_pid) }
+            .expect("duplicate PTY session server handle");
 
         assert_eq!(child.process_id(), client_pid);
 
