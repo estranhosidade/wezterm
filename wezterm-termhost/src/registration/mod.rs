@@ -93,17 +93,78 @@ pub fn register_termhost() -> anyhow::Result<()> {
     register_termhost_with(TermHostRegistration::default())
 }
 
+fn read_optional_registry_string(
+    key: &RegKey,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    match key.get_value::<String, _>(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("reading registry value {}: {}", name, e)),
+    }
+}
+
+fn restore_registry_string(
+    key: &RegKey,
+    name: &str,
+    value: &Option<String>,
+) -> std::io::Result<()> {
+    match value {
+        Some(value) => key.set_value(name, value),
+        None => match key.delete_value(name) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    }
+}
+
 fn register_termhost_with(reg: TermHostRegistration) -> anyhow::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (startup, _) = hkcu
         .create_subkey(STARTUP_KEY_PATH)
         .map_err(|e| anyhow::anyhow!("creating HKCU\\{}: {}", STARTUP_KEY_PATH, e))?;
-    startup
-        .set_value("DelegationConsole", &reg.delegation_console)
-        .map_err(|e| anyhow::anyhow!("writing DelegationConsole: {}", e))?;
-    startup
-        .set_value("DelegationTerminal", &reg.delegation_terminal)
-        .map_err(|e| anyhow::anyhow!("writing DelegationTerminal: {}", e))?;
+
+    // Snapshot both values so a failure on the second write cannot leave a
+    // mixed console/terminal registration behind.
+    let old_console = read_optional_registry_string(&startup, "DelegationConsole")?;
+    let old_terminal = read_optional_registry_string(&startup, "DelegationTerminal")?;
+
+    let write_result = (|| -> anyhow::Result<()> {
+        startup
+            .set_value("DelegationConsole", &reg.delegation_console)
+            .map_err(|e| anyhow::anyhow!("writing DelegationConsole: {}", e))?;
+        startup
+            .set_value("DelegationTerminal", &reg.delegation_terminal)
+            .map_err(|e| anyhow::anyhow!("writing DelegationTerminal: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(write_error) = write_result {
+        let rollback_console =
+            restore_registry_string(&startup, "DelegationConsole", &old_console);
+        let rollback_terminal =
+            restore_registry_string(&startup, "DelegationTerminal", &old_terminal);
+
+        if let Err(rollback_error) = rollback_console {
+            return Err(anyhow::anyhow!(
+                "updating default terminal failed ({:#}) and DelegationConsole rollback failed ({})",
+                write_error,
+                rollback_error
+            ));
+        }
+        if let Err(rollback_error) = rollback_terminal {
+            return Err(anyhow::anyhow!(
+                "updating default terminal failed ({:#}) and DelegationTerminal rollback failed ({})",
+                write_error,
+                rollback_error
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "updating default terminal failed; the previous Delegation values were restored: {:#}",
+            write_error
+        ));
+    }
+
     log::info!(
         "Registered as default terminal (console={}, terminal={})",
         reg.delegation_console,
@@ -127,35 +188,18 @@ fn current_registration() -> anyhow::Result<Option<TermHostRegistration>> {
             ))
         }
     };
-    let console: std::io::Result<String> = startup.get_value("DelegationConsole");
-    let terminal: std::io::Result<String> = startup.get_value("DelegationTerminal");
+
+    let console = read_optional_registry_string(&startup, "DelegationConsole")?;
+    let terminal = read_optional_registry_string(&startup, "DelegationTerminal")?;
     match (console, terminal) {
-        (Ok(c), Ok(t)) => Ok(Some(TermHostRegistration {
+        (Some(c), Some(t)) => Ok(Some(TermHostRegistration {
             delegation_console: c,
             delegation_terminal: t,
         })),
-        (Err(ref c), Err(ref t))
-            if c.kind() == std::io::ErrorKind::NotFound
-                && t.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        (Ok(_), Err(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            log::warn!(
-                "DelegationConsole set but DelegationTerminal missing \
-                 (partial state)"
-            );
-            Ok(None)
-        }
-        (Err(ref e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => {
-            log::warn!(
-                "DelegationTerminal set but DelegationConsole missing \
-                 (partial state)"
-            );
-            Ok(None)
-        }
-        (Ok(_), Err(e)) => Err(anyhow::anyhow!("reading termhost terminal key: {}", e)),
-        (Err(e), _) => Err(anyhow::anyhow!("reading termhost keys: {}", e)),
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(anyhow::anyhow!(
+            "only one of DelegationConsole/DelegationTerminal is present; refusing to guess the previous terminal selection"
+        )),
     }
 }
 
@@ -209,44 +253,41 @@ pub(crate) fn capture_delegation_backup() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Restore DelegationConsole/DelegationTerminal from the WezTerm_Last_*
-/// backup values. Returns `true` on restore, `false` if skipped (current
-/// default is not WezTerm — interloper protection). Always clears the
-/// backup values afterward.
+/// Restore DelegationConsole/DelegationTerminal from the saved backup.
+/// Returns false when another terminal is now selected. Any missing, partial,
+/// or unreadable backup is an error and is preserved for manual recovery.
 pub(crate) fn restore_delegation_backup() -> anyhow::Result<bool> {
     let current = current_registration()?;
     let is_default = current.as_ref().map(is_wezterm_default).unwrap_or(false);
 
     if !is_default {
         log::info!(
-            "Current default is not WezTerm; leaving DelegationConsole/DelegationTerminal unchanged"
+            "Current default is not WezTerm; leaving DelegationConsole/DelegationTerminal and backup unchanged"
         );
-        clear_delegation_backup()?;
         return Ok(false);
     }
 
-    // Read backup values. Missing → null GUID (treated as "Let Windows decide").
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (console, terminal) = match hkcu.open_subkey_with_flags(STARTUP_KEY_PATH, KEY_READ) {
-        Ok(startup) => {
-            let console: String = startup
-                .get_value(WEZTERM_LAST_CONSOLE)
-                .unwrap_or_else(|_| TERMHOST_LET_WINDOWS_DECIDE.to_string());
-            let terminal: String = startup
-                .get_value(WEZTERM_LAST_TERMINAL)
-                .unwrap_or_else(|_| TERMHOST_LET_WINDOWS_DECIDE.to_string());
-            (console, terminal)
+    let startup = hkcu
+        .open_subkey_with_flags(STARTUP_KEY_PATH, KEY_READ)
+        .map_err(|e| anyhow::anyhow!(
+            "opening HKCU\\{} for backup restore: {}",
+            STARTUP_KEY_PATH,
+            e
+        ))?;
+    let console = read_optional_registry_string(&startup, WEZTERM_LAST_CONSOLE)?;
+    let terminal = read_optional_registry_string(&startup, WEZTERM_LAST_TERMINAL)?;
+    let (console, terminal) = match (console, terminal) {
+        (Some(console), Some(terminal)) => (console, terminal),
+        (None, None) => {
+            return Err(anyhow::anyhow!(
+                "previous terminal backup is missing; refusing to replace the current Delegation values"
+            ));
         }
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => (
-            TERMHOST_LET_WINDOWS_DECIDE.to_string(),
-            TERMHOST_LET_WINDOWS_DECIDE.to_string(),
-        ),
-        Err(e) => {
-            log::warn!("Failed to read backup values: {}; restoring null GUID", e);
-            (
-                TERMHOST_LET_WINDOWS_DECIDE.to_string(),
-                TERMHOST_LET_WINDOWS_DECIDE.to_string(),
-            )
+        _ => {
+            return Err(anyhow::anyhow!(
+                "previous terminal backup is partial; refusing to replace the current Delegation values"
+            ));
         }
     };
 
@@ -262,6 +303,7 @@ pub(crate) fn restore_delegation_backup() -> anyhow::Result<bool> {
         terminal
     );
 
+    // Delete backups only after the two Delegation values were restored.
     clear_delegation_backup()?;
     Ok(true)
 }
@@ -270,9 +312,43 @@ pub(crate) fn restore_delegation_backup() -> anyhow::Result<bool> {
 /// Idempotent: no-op if absent.
 pub(crate) fn clear_delegation_backup() -> anyhow::Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(startup) = hkcu.open_subkey_with_flags(STARTUP_KEY_PATH, KEY_WRITE) {
-        let _ = startup.delete_value(WEZTERM_LAST_CONSOLE);
-        let _ = startup.delete_value(WEZTERM_LAST_TERMINAL);
+    let startup = hkcu
+        .open_subkey_with_flags(STARTUP_KEY_PATH, KEY_READ | KEY_WRITE)
+        .map_err(|e| anyhow::anyhow!(
+            "opening HKCU\\{} to clear backup: {}",
+            STARTUP_KEY_PATH,
+            e
+        ))?;
+
+    let old_console = read_optional_registry_string(&startup, WEZTERM_LAST_CONSOLE)?;
+    let old_terminal = read_optional_registry_string(&startup, WEZTERM_LAST_TERMINAL)?;
+    match (&old_console, &old_terminal) {
+        (None, None) => return Ok(()),
+        (Some(_), Some(_)) => {}
+        _ => {
+            return Err(anyhow::anyhow!(
+                "backup values became partial before cleanup; preserving the remaining value"
+            ));
+        }
+    }
+
+    startup
+        .delete_value(WEZTERM_LAST_CONSOLE)
+        .map_err(|e| anyhow::anyhow!("deleting console backup: {}", e))?;
+
+    if let Err(delete_error) = startup.delete_value(WEZTERM_LAST_TERMINAL) {
+        let rollback = restore_registry_string(&startup, WEZTERM_LAST_CONSOLE, &old_console);
+        return match rollback {
+            Ok(()) => Err(anyhow::anyhow!(
+                "deleting terminal backup failed; console backup was restored: {}",
+                delete_error
+            )),
+            Err(rollback_error) => Err(anyhow::anyhow!(
+                "deleting terminal backup failed ({}) and console-backup rollback failed ({}); manual recovery may be required",
+                delete_error,
+                rollback_error
+            )),
+        };
     }
     Ok(())
 }
