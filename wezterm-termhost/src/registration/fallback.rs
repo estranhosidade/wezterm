@@ -6,7 +6,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 use super::{
-    clsid_registry_path, find_clsid_server_path, WEZTERM_OWNED_VALUE,
+    clsid_registry_path, key_is_wezterm_owned, WEZTERM_OWNED_VALUE,
     WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID,
 };
 
@@ -54,13 +54,55 @@ pub fn register_openconsole_fallback() -> anyhow::Result<()> {
 
     let clsid = WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID;
 
-    // If a server is already registered, check ownership. Only refresh our
-    // own entries (marked with WezTermOwned) when the path has changed
-    // (e.g. install moved or upgraded). Foreign entries are left alone.
-    if let Some(existing) = find_clsid_server_path(clsid) {
-        match read_wezterm_owned_path(clsid) {
-            None => {
-                log::info!(
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key_path = clsid_registry_path(clsid);
+    let (key, disposition) = hkcu
+        .create_subkey(&key_path)
+        .map_err(|e| anyhow::anyhow!("creating HKCU\\{}: {}", key_path, e))?;
+
+    // Inspect the registration key, not merely whether the referenced EXE
+    // exists. A foreign class with a stale or missing LocalServer32 path is
+    // still foreign and must never be replaced.
+    if disposition != REG_CREATED_NEW_KEY && !key_is_wezterm_owned(&key) {
+        let existing = super::read_local_server_exe(&hkcu, clsid)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<missing or unreadable LocalServer32>".to_string());
+        return Err(anyhow::anyhow!(
+            "OpenConsole CLSID {} already has a non-WezTerm HKCU registration ({}); refusing to overwrite it",
+            clsid,
+            existing
+        ));
+    }
+
+    if let Some(stale) = read_wezterm_owned_path(clsid) {
+        if stale == bundled {
+            log::info!(
+                "Bundled OpenConsole.exe already registered at {}; skipping fallback",
+                stale.display()
+            );
+            return Ok(());
+        }
+        log::info!(
+            "Refreshing WezTerm-owned OpenConsole fallback from {} to {}",
+            stale.display(),
+            bundled.display()
+        );
+    }
+
+    // Mark only a newly-created key or a key positively identified as ours.
+    // A partial write remains safely identifiable by the disable command.
+    key.set_value(WEZTERM_OWNED_VALUE, &1u32)
+        .map_err(|e| anyhow::anyhow!("writing WezTermOwned marker: {}", e))?;
+    key.set_value("", &"WezTerm-bundled OpenConsole (Microsoft MIT-licensed)")
+        .map_err(|e| anyhow::anyhow!("writing CLSID default value: {}", e))?;
+    let (local_server, _) = key
+        .create_subkey("LocalServer32")
+        .map_err(|e| anyhow::anyhow!("creating LocalServer32: {}", e))?;
+    let value = format!("\\\"{}\\\"", bundled.display());
+    local_server
+        .set_value("", &value)
+        .map_err(|e| anyhow::anyhow!("writing LocalServer32 value: {}", e))?;
+    log::info!(
                     "CLSID {} owned by another host at {}; \
                      skipping fallback",
                     clsid,
