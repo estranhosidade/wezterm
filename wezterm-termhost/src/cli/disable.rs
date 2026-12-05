@@ -4,21 +4,14 @@ pub struct DisableCommand {}
 
 impl DisableCommand {
     pub fn run() -> anyhow::Result<()> {
-        // Restore first but don't abort on error. The unregistrations
-        // below check ownership and are safe in any Delegation state.
-        // Leaving stale COM entries in the registry is worse than a
-        // failed restore, so we propagate the restore error only after
-        // cleanup is done.
-        let restore_result = crate::registration::restore_delegation_backup();
-        match &restore_result {
-            Ok(true) => println!("Restored previous default terminal selection."),
-            Ok(false) => println!(
+        // Do not remove the COM server while the registry may still delegate
+        // consoles to it. On any restore/read/rollback error, preserve COM
+        // registrations and the backup so the user can retry safely.
+        match crate::registration::restore_delegation_backup()? {
+            true => println!("Restored previous default terminal selection."),
+            false => println!(
                 "Current default is not WezTerm; leaving DelegationConsole/DelegationTerminal unchanged."
             ),
-            // Use eprintln (not log::error!) so the user always sees this.
-            // CLI subcommands don't set up env_logger before dispatching,
-            // so log::error! would be invisible.
-            Err(e) => eprintln!("warning: delegation restore failed: {e:#}; continuing with cleanup"),
         }
 
         let mut was_registered = false;
@@ -44,7 +37,6 @@ impl DisableCommand {
         } else {
             println!("WezTerm was not registered as the default terminal; nothing to do.");
         }
-        restore_result?;
         Ok(())
     }
 }
