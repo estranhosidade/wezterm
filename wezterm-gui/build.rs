@@ -11,56 +11,69 @@ fn main() {
             .ok()
             .and_then(|cwd| cwd.parent().map(|p| p.to_path_buf()))
             .unwrap();
-        let exe_output_dir = repo_dir.join("target").join(profile);
+        let target_root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .map(|path| if path.is_absolute() { path } else { repo_dir.join(path) })
+            .unwrap_or_else(|| repo_dir.join("target"));
+        let exe_output_dir = target_root.join(&profile);
         let windows_dir = repo_dir.join("assets").join("windows");
 
+        std::fs::create_dir_all(&exe_output_dir)
+            .expect("creating Windows runtime output directory");
+
+        // Cargo must rerun this build script whenever any bundled runtime
+        // asset changes. Always overwrite destinations so an old DLL/EXE
+        // cannot silently survive a source update in target/{debug,release}.
         let conhost_dir = windows_dir.join("conhost");
-        for name in &["conpty.dll", "OpenConsole.exe"] {
+        for name in ["conpty.dll", "OpenConsole.exe", "OpenConsoleProxy.dll"] {
             let dest_name = exe_output_dir.join(name);
             let src_name = conhost_dir.join(name);
-
-            if !dest_name.exists() {
-                std::fs::copy(&src_name, &dest_name)
-                    .context(format!(
-                        "copy {} -> {}",
-                        src_name.display(),
-                        dest_name.display()
-                    ))
-                    .unwrap();
+            println!("cargo:rerun-if-changed={}", src_name.display());
+            if !src_name.is_file() {
+                panic!("required Windows terminal-host asset is missing: {}", src_name.display());
             }
+            std::fs::copy(&src_name, &dest_name)
+                .unwrap_or_else(|e| panic!(
+                    "copy {} -> {} failed: {}",
+                    src_name.display(),
+                    dest_name.display(),
+                    e
+                ));
         }
 
         let angle_dir = windows_dir.join("angle");
-        for name in &["libEGL.dll", "libGLESv2.dll"] {
+        for name in ["libEGL.dll", "libGLESv2.dll"] {
             let dest_name = exe_output_dir.join(name);
             let src_name = angle_dir.join(name);
-
-            if !dest_name.exists() {
-                std::fs::copy(&src_name, &dest_name)
-                    .context(format!(
-                        "copy {} -> {}",
-                        src_name.display(),
-                        dest_name.display()
-                    ))
-                    .unwrap();
+            println!("cargo:rerun-if-changed={}", src_name.display());
+            if !src_name.is_file() {
+                panic!("required ANGLE runtime asset is missing: {}", src_name.display());
             }
+            std::fs::copy(&src_name, &dest_name)
+                .unwrap_or_else(|e| panic!(
+                    "copy {} -> {} failed: {}",
+                    src_name.display(),
+                    dest_name.display(),
+                    e
+                ));
         }
 
-        {
-            let dest_mesa = exe_output_dir.join("mesa");
-            let _ = std::fs::create_dir(&dest_mesa);
-            let dest_name = dest_mesa.join("opengl32.dll");
-            let src_name = windows_dir.join("mesa").join("opengl32.dll");
-            if !dest_name.exists() {
-                std::fs::copy(&src_name, &dest_name)
-                    .context(format!(
-                        "copy {} -> {}",
-                        src_name.display(),
-                        dest_name.display()
-                    ))
-                    .unwrap();
-            }
+        let dest_mesa = exe_output_dir.join("mesa");
+        std::fs::create_dir_all(&dest_mesa)
+            .expect("creating Mesa runtime output directory");
+        let dest_name = dest_mesa.join("opengl32.dll");
+        let src_name = windows_dir.join("mesa").join("opengl32.dll");
+        println!("cargo:rerun-if-changed={}", src_name.display());
+        if !src_name.is_file() {
+            panic!("required Mesa runtime asset is missing: {}", src_name.display());
         }
+        std::fs::copy(&src_name, &dest_name)
+            .unwrap_or_else(|e| panic!(
+                "copy {} -> {} failed: {}",
+                src_name.display(),
+                dest_name.display(),
+                e
+            ));
 
         // If a file named `.tag` is present, we'll take its contents for the
         // version number that we report in wezterm -h.
