@@ -224,7 +224,8 @@ pub(crate) fn capture_delegation_backup() -> anyhow::Result<()> {
         }
     }
 
-    // Decompose to (console, terminal) strings. None or missing → null GUID.
+    // Decompose to (console, terminal) strings. None means Windows had no
+    // value and is represented by the documented null GUID.
     let (console, terminal) = match current {
         Some(reg) => (reg.delegation_console, reg.delegation_terminal),
         None => (
@@ -238,12 +239,46 @@ pub(crate) fn capture_delegation_backup() -> anyhow::Result<()> {
         .create_subkey(STARTUP_KEY_PATH)
         .map_err(|e| anyhow::anyhow!("opening HKCU\\{} for backup: {}", STARTUP_KEY_PATH, e))?;
 
-    startup
-        .set_value(WEZTERM_LAST_CONSOLE, &console)
-        .map_err(|e| anyhow::anyhow!("writing backup console: {}", e))?;
-    startup
-        .set_value(WEZTERM_LAST_TERMINAL, &terminal)
-        .map_err(|e| anyhow::anyhow!("writing backup terminal: {}", e))?;
+    // Snapshot any older backup first. If the second new value cannot be
+    // written, restore both old values (including their original absence).
+    let old_console = read_optional_registry_string(&startup, WEZTERM_LAST_CONSOLE)?;
+    let old_terminal = read_optional_registry_string(&startup, WEZTERM_LAST_TERMINAL)?;
+
+    let write_result = (|| -> anyhow::Result<()> {
+        startup
+            .set_value(WEZTERM_LAST_CONSOLE, &console)
+            .map_err(|e| anyhow::anyhow!("writing backup console: {}", e))?;
+        startup
+            .set_value(WEZTERM_LAST_TERMINAL, &terminal)
+            .map_err(|e| anyhow::anyhow!("writing backup terminal: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(write_error) = write_result {
+        let rollback_console =
+            restore_registry_string(&startup, WEZTERM_LAST_CONSOLE, &old_console);
+        let rollback_terminal =
+            restore_registry_string(&startup, WEZTERM_LAST_TERMINAL, &old_terminal);
+
+        if let Err(rollback_error) = rollback_console {
+            return Err(anyhow::anyhow!(
+                "capturing previous terminal failed ({:#}) and console-backup rollback failed ({})",
+                write_error,
+                rollback_error
+            ));
+        }
+        if let Err(rollback_error) = rollback_terminal {
+            return Err(anyhow::anyhow!(
+                "capturing previous terminal failed ({:#}) and terminal-backup rollback failed ({})",
+                write_error,
+                rollback_error
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "capturing previous terminal failed; the prior backup was restored: {:#}",
+            write_error
+        ));
+    }
 
     log::info!(
         "Captured previous default terminal: console={}, terminal={}",
