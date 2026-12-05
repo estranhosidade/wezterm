@@ -44,7 +44,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir,
-    [string]$Tag = 'v1.24.11321.0',
+    [string]$Tag = 'v1.25.3131.0',
     [ValidateSet('x64', 'x86', 'ARM64')]
     [string]$Platform = 'x64',
     [ValidateSet('Release', 'Debug')]
