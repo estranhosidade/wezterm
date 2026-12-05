@@ -220,4 +220,63 @@ mod tests {
         let exe: String = local_server.get_value("").unwrap();
         assert_eq!(exe, format!("\"{}\"", exe_path.to_string_lossy()));
     }
+
+    #[test]
+    fn capture_rejects_partial_delegation_and_preserves_existing_backup() {
+        let _guard = crate::registration::BACKUP_TEST_GUARD
+            .lock()
+            .unwrap();
+        let _startup_guard = StartupKeyGuard::capture();
+        cleanup_backup_values();
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (startup, _) = hkcu.create_subkey(STARTUP_KEY).unwrap();
+        startup
+            .set_value(DELEGATION_CONSOLE, &"{OTHER-CONSOLE}".to_string())
+            .unwrap();
+        let _ = startup.delete_value(DELEGATION_TERMINAL);
+        startup
+            .set_value(LAST_TERMINAL, &"{KEEP-THIS-BACKUP}".to_string())
+            .unwrap();
+
+        let error = crate::registration::capture_delegation_backup()
+            .expect_err("a partial Delegation registration must fail closed");
+        assert!(error.to_string().contains("only one of"));
+
+        let startup = hkcu.open_subkey_with_flags(STARTUP_KEY, KEY_READ).unwrap();
+        let console: String = startup.get_value(DELEGATION_CONSOLE).unwrap();
+        let terminal: std::io::Result<String> = startup.get_value(DELEGATION_TERMINAL);
+        let backup: String = startup.get_value(LAST_TERMINAL).unwrap();
+        assert_eq!(console, "{OTHER-CONSOLE}");
+        assert!(terminal.is_err());
+        assert_eq!(backup, "{KEEP-THIS-BACKUP}");
+    }
+
+    #[test]
+    fn enable_does_not_overwrite_foreign_clsid_with_stale_server_path() {
+        let test_key = TestClsid::new();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(test_key.key_path()).unwrap();
+        let (local_server, _) = key.create_subkey("LocalServer32").unwrap();
+        local_server
+            .set_value("", &"C:\\\\missing\\\\foreign-terminal.exe".to_string())
+            .unwrap();
+
+        let error = register_local_server_for_clsid(
+            &test_key.clsid,
+            std::path::Path::new("C:\\\\wezterm\\\\wezterm-gui.exe"),
+        )
+        .expect_err("an unowned CLSID must not be replaced even when its path is stale");
+        assert!(error.to_string().contains("not marked WezTerm-owned"));
+
+        let key = hkcu
+            .open_subkey_with_flags(test_key.key_path(), KEY_READ)
+            .unwrap();
+        let owned: std::io::Result<u32> = key.get_value(crate::WEZTERM_OWNED_VALUE);
+        assert!(owned.is_err());
+        let local_server = key.open_subkey("LocalServer32").unwrap();
+        let value: String = local_server.get_value("").unwrap();
+        assert_eq!(value, "C:\\\\missing\\\\foreign-terminal.exe");
+    }
+
 }
