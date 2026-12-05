@@ -90,54 +90,67 @@ pub fn register_proxy_stub_per_user(dll_path: &Path) -> anyhow::Result<()> {
     // marked InProcServer32 child is accepted as an interrupted older
     // WezTerm installation and can be completed safely.
     let existing_clsid = open_optional_subkey(&hkcu, &clsid_path)?;
-    let clsid_was_owned = if let Some(ref clsid_key) = existing_clsid {
-        let inproc_owned = open_optional_subkey(&hkcu, &inproc_path)?
+    let parent_was_owned = existing_clsid
+        .as_ref()
+        .map(key_is_wezterm_owned)
+        .unwrap_or(false);
+    let inproc_was_owned = if existing_clsid.is_some() {
+        open_optional_subkey(&hkcu, &inproc_path)?
             .as_ref()
             .map(key_is_wezterm_owned)
-            .unwrap_or(false);
-        if !key_is_wezterm_owned(clsid_key) && !inproc_owned {
-            let path = open_optional_subkey(&hkcu, &inproc_path)?
-                .and_then(|key| key.get_value::<String, _>("").ok())
-                .unwrap_or_else(|| "<missing or unreadable InProcServer32>".to_string());
-            anyhow::bail!(
-                "proxy CLSID {} already has a non-WezTerm HKCU registration ({}); refusing to overwrite it",
-                WEZTERM_PROXY_STUB_CLSID,
-                path
-            );
-        }
-        key_is_wezterm_owned(clsid_key) || inproc_owned
+            .unwrap_or(false)
     } else {
-        if open_optional_subkey(&hklm, &clsid_path)?.is_some() {
-            let machine_server = open_optional_subkey(&hklm, &inproc_path)?
-                .and_then(|key| key.get_value::<String, _>("").ok())
-                .unwrap_or_else(|| "<missing or unreadable InProcServer32>".to_string());
-            anyhow::bail!(
-                "proxy CLSID {} is registered machine-wide ({}); refusing to shadow it with HKCU",
-                WEZTERM_PROXY_STUB_CLSID,
-                machine_server
-            );
-        }
         false
     };
 
+    if existing_clsid.is_some() && !parent_was_owned && !inproc_was_owned {
+        let path = open_optional_subkey(&hkcu, &inproc_path)?
+            .and_then(|key| key.get_value::<String, _>("").ok())
+            .unwrap_or_else(|| "<missing or unreadable InProcServer32>".to_string());
+        anyhow::bail!(
+            "proxy CLSID {} already has a non-WezTerm HKCU registration ({}); refusing to overwrite it",
+            WEZTERM_PROXY_STUB_CLSID,
+            path
+        );
+    }
+
+    if existing_clsid.is_none() && open_optional_subkey(&hklm, &clsid_path)?.is_some() {
+        let machine_server = open_optional_subkey(&hklm, &inproc_path)?
+            .and_then(|key| key.get_value::<String, _>("").ok())
+            .unwrap_or_else(|| "<missing or unreadable InProcServer32>".to_string());
+        anyhow::bail!(
+            "proxy CLSID {} is registered machine-wide ({}); refusing to shadow it with HKCU",
+            WEZTERM_PROXY_STUB_CLSID,
+            machine_server
+        );
+    }
+
     let clsid_key = match existing_clsid {
-        Some(key) => key,
+        Some(_) => hkcu
+            .open_subkey_with_flags(&clsid_path, KEY_READ | KEY_WRITE)
+            .map_err(|e| anyhow::anyhow!("opening HKCU\\{} for update: {}", clsid_path, e))?,
         None => hkcu
             .create_subkey(&clsid_path)
             .map(|(key, _)| key)
             .map_err(|e| anyhow::anyhow!("creating HKCU\\{}: {}", clsid_path, e))?,
     };
 
-    // Write the parent ownership marker before children so partial setup is
-    // still recognizable by the ownership-checked disable command.
-    if !clsid_was_owned {
+    // Mark only a newly-created class root or one already positively
+    // identified as WezTerm-owned. An interrupted old install may have
+    // marked only InProcServer32; in that case leave the parent metadata
+    // untouched and modify only the owned child.
+    if existing_clsid.is_none() {
         clsid_key
             .set_value(WEZTERM_OWNED_VALUE, &1u32)
             .map_err(|e| anyhow::anyhow!("writing proxy CLSID ownership marker: {}", e))?;
+        clsid_key
+            .set_value("", &"WezTerm TermHost Proxy Stub")
+            .map_err(|e| anyhow::anyhow!("writing proxy CLSID default value: {}", e))?;
+    } else if parent_was_owned {
+        clsid_key
+            .set_value("", &"WezTerm TermHost Proxy Stub")
+            .map_err(|e| anyhow::anyhow!("writing proxy CLSID default value: {}", e))?;
     }
-    clsid_key
-        .set_value("", &"WezTerm TermHost Proxy Stub")
-        .map_err(|e| anyhow::anyhow!("writing proxy CLSID default value: {}", e))?;
 
     let (inproc, _) = clsid_key
         .create_subkey("InProcServer32")
