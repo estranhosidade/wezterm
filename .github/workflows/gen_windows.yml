@@ -8,6 +8,18 @@ on:
         type: boolean
         required: false
         default: false
+  push:
+    branches:
+      - windows-terminal-host/hardening
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/gen_windows.yml"
+      - "assets/windows/**/*"
+      - "ci/deploy.sh"
+      - "ci/windows-installer.iss"
   pull_request:
     branches:
       - main
