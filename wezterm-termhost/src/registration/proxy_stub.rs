@@ -90,6 +90,7 @@ pub fn register_proxy_stub_per_user(dll_path: &Path) -> anyhow::Result<()> {
     // marked InProcServer32 child is accepted as an interrupted older
     // WezTerm installation and can be completed safely.
     let existing_clsid = open_optional_subkey(&hkcu, &clsid_path)?;
+    let class_is_new = existing_clsid.is_none();
     let parent_was_owned = existing_clsid
         .as_ref()
         .map(key_is_wezterm_owned)
@@ -139,7 +140,7 @@ pub fn register_proxy_stub_per_user(dll_path: &Path) -> anyhow::Result<()> {
     // identified as WezTerm-owned. An interrupted old install may have
     // marked only InProcServer32; in that case leave the parent metadata
     // untouched and modify only the owned child.
-    if existing_clsid.is_none() {
+    if class_is_new {
         clsid_key
             .set_value(WEZTERM_OWNED_VALUE, &1u32)
             .map_err(|e| anyhow::anyhow!("writing proxy CLSID ownership marker: {}", e))?;
