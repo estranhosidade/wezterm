@@ -42,34 +42,20 @@ pub(crate) fn handle_handoff(
     client: HANDLE,
     startup: TerminalStartupInfoOwned,
 ) -> anyhow::Result<()> {
-    let client_pid = pid_of(client);
-
-    debug_assert!(
+    anyhow::ensure!(
         !in_handle_out.is_null() && !out_handle_out.is_null(),
-        "IDL contract: ITerminalHandoff3 [out] HANDLE* must be non-null"
+        "ITerminalHandoff3 returned null pipe out-parameter pointers"
     );
+    anyhow::ensure!(!signal.is_null(), "ConPTY signal handle is null");
+    anyhow::ensure!(!reference.is_null(), "ConPTY reference handle is null");
+    anyhow::ensure!(!server.is_null(), "ConPTY session server handle is null");
+
+    let client_pid = pid_of(client);
 
     let (their_read_in, our_write) =
         create_anon_pipe(true, false).context("create_anon_pipe for ConPTY stdin")?;
     let (our_read, their_write_out) =
         create_anon_pipe(false, true).context("create_anon_pipe for ConPTY stdout")?;
-
-    // Forget the ConPTY-side OwnedHandles: their handles are now owned
-    // by the caller's out-param slots. If we let them drop, they would
-    // close before the COM runtime marshals them to conhost.
-    let their_read_raw = their_read_in.as_raw_handle() as HANDLE;
-    let their_write_raw = their_write_out.as_raw_handle() as HANDLE;
-    mem::forget(their_read_in);
-    mem::forget(their_write_out);
-
-    unsafe {
-        *in_handle_out = their_read_raw;
-        *out_handle_out = their_write_raw;
-    }
-
-    // Mark received only after out-params are written: on failure, conhost
-    // gets E_FAIL and await_handoff()'s fallback still fires.
-    HANDOFF_RECEIVED.store(true, Ordering::SeqCst);
 
     let config = config::configuration();
     let initial_size = PtySize {
@@ -87,28 +73,31 @@ pub(crate) fn handle_handoff(
         pixel_height: 0,
     };
 
-    // Same rationale as above: detach the terminal-side OwnedHandles
-    // before from_raw_handles takes ownership (it wraps the read handle
-    // and duplicates the write handle).
+    // Transfer our pipe ends into the PTY adapter. The adapter now owns
+    // them and returns an error if the protocol's borrowed handles cannot
+    // be duplicated. Because the conhost-side outputs are not written yet,
+    // any failure here leaves the COM caller with no half-completed handoff.
     let our_read_raw = our_read.as_raw_handle() as HANDLE;
     let our_write_raw = our_write.as_raw_handle() as HANDLE;
     mem::forget(our_read);
     mem::forget(our_write);
 
-    let master: Box<dyn MasterPty + Send> = Box::new(unsafe {
-        RawHandlesMasterPty::from_raw_handles(
-            our_read_raw,
-            our_write_raw,
-            signal,
-            reference,
-            initial_size,
-        )
-    });
-    // Wait on the PTY server handle rather than the initial client
-    // process: the client can exit after spawning another console
-    // process, but the ConPTY session is still alive.
+    let master: Box<dyn MasterPty + Send> = Box::new(
+        unsafe {
+            RawHandlesMasterPty::from_raw_handles(
+                our_read_raw,
+                our_write_raw,
+                signal,
+                reference,
+                initial_size,
+            )
+        }
+        .context("constructing ConPTY master")?,
+    );
+
     let child: Box<dyn Child + Send + Sync> =
-        Box::new(unsafe { TermHostChild::from_raw(server, client_pid) });
+        Box::new(unsafe { TermHostChild::from_raw(server, client_pid) }
+            .context("retaining ConPTY session server handle")?);
 
     let title = startup
         .title
@@ -119,17 +108,28 @@ pub(crate) fn handle_handoff(
 
     // Stage the show-window hint for apply_pending_window_state.
     super::set_pending_startup_state(&startup);
-
     let position = startup_position(&startup);
+
+    // Commit the ConPTY-side ends to conhost only after all terminal-side
+    // resources were successfully acquired. These raw handles now belong to
+    // the COM caller and must not be closed by our OwnedHandle wrappers.
+    let their_read_raw = their_read_in.as_raw_handle() as HANDLE;
+    let their_write_raw = their_write_out.as_raw_handle() as HANDLE;
+    mem::forget(their_read_in);
+    mem::forget(their_write_out);
+    unsafe {
+        *in_handle_out = their_read_raw;
+        *out_handle_out = their_write_raw;
+    }
+    HANDOFF_RECEIVED.store(true, Ordering::SeqCst);
 
     promise::spawn::spawn(async move {
         let _activity = mux::activity::Activity::new();
 
         // Panics during attach propagate to the spawn executor, which
-        // routes them to wnd_proc's catch_unwind (window.rs:2994) →
-        // process::exit(1). There is no recovery path: out-params were
-        // delivered to the COM caller at S_OK return, so conhost has no
-        // retry either.
+        // routes them to wnd_proc's catch_unwind (window.rs:2994) -> process::exit(1).
+        // There is no recovery path: out-params were delivered to the COM caller
+        // at S_OK return, so conhost has no retry either.
         if let Err(e) =
             attach_pane_to_new_window(master, child, title, initial_size, position).await
         {
@@ -138,7 +138,7 @@ pub(crate) fn handle_handoff(
             // attach failure is unrecoverable: master/child are consumed, conhost
             // has no retry path. Spawn a default-profile window so the user sees
             // something rather than nothing. Use the unconditional helper: on a
-            // warm instance the `_if_mux_is_empty` guard would no-op here.
+            // warm instance the _if_mux_is_empty guard would no-op here.
             spawn_replacement_tab().await;
         }
     })
