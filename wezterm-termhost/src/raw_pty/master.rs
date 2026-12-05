@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use portable_pty::{MasterPty, PtySize};
 use winapi::ctypes::c_void;
 use winapi::shared::ntdef::HANDLE;
-use winapi::um::handleapi::CloseHandle;
 
 use super::io::{dup_handle, HandleReader, HandleWriter, PTY_SIGNAL_RESIZE_WINDOW};
 
@@ -14,11 +13,11 @@ use super::io::{dup_handle, HandleReader, HandleWriter, PTY_SIGNAL_RESIZE_WINDOW
 /// "reference" handle that anchors session lifetime.
 pub struct RawHandlesMasterPty {
     read: Mutex<Option<OwnedHandle>>,
-    write: Mutex<Option<RawHandle>>,
-    signal: Mutex<Option<RawHandle>>,
+    write: Mutex<Option<OwnedHandle>>,
+    signal: Mutex<Option<OwnedHandle>>,
     // Duplicate of the ConPTY reference handle (MS spec #492). Held for
     // the struct's lifetime to keep the session alive. See `from_raw_handles`.
-    reference: Mutex<Option<RawHandle>>,
+    reference: Mutex<Option<OwnedHandle>>,
     size: Mutex<PtySize>,
 }
 
@@ -69,81 +68,73 @@ impl RawHandlesMasterPty {
         // Therefore: dup_handle, retain for struct lifetime, close on Drop.
         reference: HANDLE,
         initial_size: PtySize,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let read_owned = if read.is_null() {
             None
         } else {
             Some(OwnedHandle::from_raw_handle(read as RawHandle))
         };
+        // The write handle's ownership is transferred by the caller. Keep
+        // that owned handle directly; duplicating it only adds a failure mode.
         let write_owned = if write.is_null() {
             None
         } else {
             Some(OwnedHandle::from_raw_handle(write as RawHandle))
         };
 
-        let write = write_owned
-            .as_ref()
-            .and_then(|owned| dup_or_warn(owned.as_raw_handle() as HANDLE, "write pipe"));
-
         let signal_h = if signal.is_null() {
             None
         } else {
-            dup_or_warn(signal, "signal pipe")
+            let raw = dup_handle(signal).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "DuplicateHandle for signal pipe failed: {}",
+                    io::Error::last_os_error()
+                )
+            })?;
+            Some(unsafe { OwnedHandle::from_raw_handle(raw) })
         };
 
         // Retain a duplicate of the ConPTY reference handle — see parameter
-        // doc above for the full contract.
+        // doc above for the full contract. Failure is fatal: without this
+        // reference the ConPTY session may be torn down after handoff.
         let reference_h = if reference.is_null() {
             None
         } else {
-            dup_or_warn(reference, "ConPTY reference")
+            let raw = dup_handle(reference).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "DuplicateHandle for ConPTY reference failed: {}",
+                    io::Error::last_os_error()
+                )
+            })?;
+            Some(unsafe { OwnedHandle::from_raw_handle(raw) })
         };
 
-        Self {
+        Ok(Self {
             read: Mutex::new(read_owned),
-            write: Mutex::new(write),
+            write: Mutex::new(write_owned),
             signal: Mutex::new(signal_h),
             reference: Mutex::new(reference_h),
             size: Mutex::new(initial_size),
-        }
+        })
     }
 
     #[cfg(test)]
     pub fn signal_handle(&self) -> Option<RawHandle> {
-        self.signal.lock().unwrap().clone()
+        self.signal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.as_raw_handle())
     }
 
     #[cfg(test)]
     pub fn reference_handle(&self) -> Option<RawHandle> {
-        self.reference.lock().unwrap().clone()
+        self.reference
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.as_raw_handle())
     }
-}
-
-impl Drop for RawHandlesMasterPty {
-    fn drop(&mut self) {
-        close_handle(&self.write);
-        close_handle(&self.signal);
-        close_handle(&self.reference);
-    }
-}
-
-fn close_handle(h: &Mutex<Option<RawHandle>>) {
-    if let Some(h) = h.lock().unwrap().take() {
-        unsafe {
-            CloseHandle(h as HANDLE);
-        }
-    }
-}
-
-fn dup_or_warn(src: HANDLE, label: &str) -> Option<RawHandle> {
-    dup_handle(src).or_else(|| {
-        log::warn!(
-            "DuplicateHandle for {} failed: {}",
-            label,
-            io::Error::last_os_error()
-        );
-        None
-    })
 }
 
 impl MasterPty for RawHandlesMasterPty {
@@ -153,7 +144,8 @@ impl MasterPty for RawHandlesMasterPty {
             .signal
             .lock()
             .unwrap()
-            .clone()
+            .as_ref()
+            .map(|handle| handle.as_raw_handle() as HANDLE)
             .ok_or_else(|| anyhow::anyhow!("signal pipe handle not available"))?;
 
         let id_bytes = PTY_SIGNAL_RESIZE_WINDOW.to_le_bytes();
@@ -171,7 +163,7 @@ impl MasterPty for RawHandlesMasterPty {
         let mut bytes_written: u32 = 0;
         let ok = unsafe {
             winapi::um::fileapi::WriteFile(
-                signal_handle as HANDLE,
+                signal_handle,
                 bytes.as_ptr() as *const c_void,
                 bytes.len() as u32,
                 &mut bytes_written,
@@ -214,13 +206,13 @@ impl MasterPty for RawHandlesMasterPty {
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
-        let raw = self
+        let owned = self
             .write
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("writer already taken"))?;
-        Ok(Box::new(HandleWriter { handle: Some(raw) }))
+        Ok(Box::new(HandleWriter { handle: Some(owned) }))
     }
 }
 
@@ -238,7 +230,8 @@ mod tests {
                 std::ptr::null_mut(),
                 PtySize::default(),
             )
-        };
+        }
+        .unwrap();
         assert!(pty.signal_handle().is_none());
         assert!(pty.take_writer().is_err());
     }
@@ -259,7 +252,8 @@ mod tests {
                 event,
                 PtySize::default(),
             )
-        };
+        }
+        .unwrap();
 
         // Contract part 1 (ownership): the raw `reference` param is `[in]`
         // and borrowed — from_raw_handles must NOT close it. Doing so would
@@ -312,7 +306,8 @@ mod tests {
                     pixel_height: 0,
                 },
             )
-        };
+        }
+        .unwrap();
         // from_raw_handles duplicated signal_write, so the original is still ours.
         unsafe {
             CloseHandle(signal_write);
@@ -366,7 +361,8 @@ mod tests {
                 std::ptr::null_mut(),
                 PtySize::default(),
             )
-        };
+        }
+        .unwrap();
         let result = pty.resize(PtySize {
             rows: 50,
             cols: 100,
@@ -396,7 +392,8 @@ mod tests {
                 std::ptr::null_mut(),
                 PtySize::default(),
             )
-        };
+        }
+        .unwrap();
 
         let mut writer = pty
             .take_writer()
