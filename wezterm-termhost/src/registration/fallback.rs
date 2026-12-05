@@ -48,24 +48,65 @@ pub fn register_openconsole_fallback() -> anyhow::Result<()> {
         ))?;
 
     let clsid = WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID;
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key_path = clsid_registry_path(clsid);
-    let (key, disposition) = hkcu
-        .create_subkey(&key_path)
-        .map_err(|e| anyhow::anyhow!("creating HKCU\\{}: {}", key_path, e))?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
-    // Check the key itself, not whether its referenced EXE happens to exist.
-    // A foreign class with a stale/missing LocalServer32 path is still foreign.
-    if disposition != REG_CREATED_NEW_KEY && !key_is_wezterm_owned(&key) {
-        let existing = super::read_local_server_exe(&hkcu, clsid)
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<missing or unreadable LocalServer32>".to_string());
-        return Err(anyhow::anyhow!(
-            "OpenConsole CLSID {} already has a non-WezTerm HKCU registration ({}); refusing to overwrite it",
-            clsid,
-            existing
-        ));
-    }
+    // Prefer an existing per-user registration only when it is positively
+    // marked as ours. Otherwise, do not create an HKCU override that shadows
+    // a foreign machine-wide COM server.
+    let key = match hkcu.open_subkey_with_flags(&key_path, KEY_READ | KEY_WRITE) {
+        Ok(key) if key_is_wezterm_owned(&key) => key,
+        Ok(_) => {
+            let existing = super::read_local_server_exe(&hkcu, clsid)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<missing or unreadable LocalServer32>".to_string());
+            return Err(anyhow::anyhow!(
+                "OpenConsole CLSID {} already has a non-WezTerm HKCU registration ({}); refusing to overwrite it",
+                clsid,
+                existing
+            ));
+        }
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            match hklm.open_subkey_with_flags(&key_path, KEY_READ) {
+                Ok(_) => {
+                    let existing = super::read_local_server_exe(&hklm, clsid)
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<missing or unreadable LocalServer32>".to_string());
+                    return Err(anyhow::anyhow!(
+                        "OpenConsole CLSID {} is already registered machine-wide ({}); refusing to shadow it with an HKCU registration",
+                        clsid,
+                        existing
+                    ));
+                }
+                Err(ref machine_error)
+                    if machine_error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    hkcu.create_subkey(&key_path)
+                        .map(|(key, _)| key)
+                        .map_err(|e| anyhow::anyhow!(
+                            "creating HKCU\\{}: {}",
+                            key_path,
+                            e
+                        ))?
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "checking HKLM\\{} before creating a per-user fallback: {}",
+                        key_path,
+                        e
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "opening HKCU\\{} before fallback registration: {}",
+                key_path,
+                e
+            ));
+        }
+    };
 
     if let Some(existing) = read_wezterm_owned_path(clsid) {
         if existing == bundled {
@@ -82,9 +123,8 @@ pub fn register_openconsole_fallback() -> anyhow::Result<()> {
         );
     }
 
-    // Ownership is written only after proving this key is new or ours. This
-    // lets disable clean up a partial registration without touching foreign
-    // CLSIDs.
+    // Ownership is written only after proving this key is ours or newly
+    // created. Disable can recognize a partially-written registration safely.
     key.set_value(WEZTERM_OWNED_VALUE, &1u32)
         .map_err(|e| anyhow::anyhow!("writing WezTermOwned marker: {}", e))?;
     key.set_value("", &"WezTerm-bundled OpenConsole (Microsoft MIT-licensed)")
