@@ -9,7 +9,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
 use winapi::ctypes::c_void;
 use winapi::shared::ntdef::HANDLE;
-use winapi::um::handleapi::{CloseHandle, DuplicateHandle, SetHandleInformation};
+use winapi::um::handleapi::{DuplicateHandle, SetHandleInformation};
 use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
 use winapi::um::namedpipeapi::CreatePipe;
 use winapi::um::processthreadsapi::GetCurrentProcess;
@@ -131,21 +131,20 @@ impl Read for HandleReader {
 }
 
 pub(crate) struct HandleWriter {
-    pub(crate) handle: Option<RawHandle>,
+    pub(crate) handle: Option<OwnedHandle>,
 }
-
-unsafe impl Send for HandleWriter {}
 
 impl Write for HandleWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let h = self
             .handle
+            .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "handle closed"))?;
         use winapi::um::fileapi::WriteFile;
         let mut bytes_written: u32 = 0;
         let ok = unsafe {
             WriteFile(
-                h as *mut c_void,
+                h.as_raw_handle() as *mut c_void,
                 buf.as_ptr() as *const c_void,
                 buf.len() as u32,
                 &mut bytes_written,
@@ -164,12 +163,3 @@ impl Write for HandleWriter {
     }
 }
 
-impl Drop for HandleWriter {
-    fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            unsafe {
-                CloseHandle(h as HANDLE);
-            }
-        }
-    }
-}
