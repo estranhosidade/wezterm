@@ -21,8 +21,6 @@ pub struct RawHandlesMasterPty {
     size: Mutex<PtySize>,
 }
 
-unsafe impl Send for RawHandlesMasterPty {}
-
 impl std::fmt::Debug for RawHandlesMasterPty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RawHandlesMasterPty")
