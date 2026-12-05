@@ -287,9 +287,12 @@ mod tests {
         let console: String = startup.get_value(DELEGATION_CONSOLE).unwrap();
         assert_eq!(console, "{OTHER-HOST}");
 
-        // Verify backup values WERE cleared (always cleaned up)
-        let result: Result<String, _> = startup.get_value(LAST_CONSOLE);
-        assert!(result.is_err());
+        // Keep the backup so the user can retry or inspect it; a different
+        // terminal is now active and must not be overwritten by disable().
+        let saved_console: String = startup.get_value(LAST_CONSOLE).unwrap();
+        let saved_terminal: String = startup.get_value(LAST_TERMINAL).unwrap();
+        assert_eq!(saved_console, "{SAVED-CONSOLE}");
+        assert_eq!(saved_terminal, "{SAVED-TERMINAL}");
 
         cleanup_backup_values();
     }
@@ -329,13 +332,17 @@ mod tests {
         assert_eq!(console, "{OTHER-CONSOLE}");
         let terminal: String = startup.get_value(DELEGATION_TERMINAL).unwrap();
         assert_eq!(terminal, crate::WEZTERM_TERMHOST_TERMINAL_CLSID);
+        let saved_console: String = startup.get_value(LAST_CONSOLE).unwrap();
+        let saved_terminal: String = startup.get_value(LAST_TERMINAL).unwrap();
+        assert_eq!(saved_console, "{SAVED-CONSOLE}");
+        assert_eq!(saved_terminal, "{SAVED-TERMINAL}");
 
         cleanup_backup_values();
     }
 
-    /// Verify restore_delegation_backup uses null GUID when backup is missing.
+    /// A missing backup must never be interpreted as "Let Windows decide".
     #[test]
-    fn missing_backup_restores_null_guid() {
+    fn missing_backup_does_not_assume_null_guid() {
         let _guard = crate::registration::BACKUP_TEST_GUARD
             .lock()
             .unwrap();
@@ -344,8 +351,6 @@ mod tests {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (startup, _) = hkcu.create_subkey(STARTUP_KEY).unwrap();
 
-        // Both Delegation* values must be set so current_registration()
-        // returns Some (partial state would return None and skip restore).
         startup
             .set_value(
                 DELEGATION_CONSOLE,
@@ -359,15 +364,17 @@ mod tests {
             )
             .unwrap();
 
-        let restored = crate::registration::restore_delegation_backup().unwrap();
-        assert!(restored);
+        let error = crate::registration::restore_delegation_backup()
+            .expect_err("missing backup must not be replaced with null GUIDs");
+        assert!(error.to_string().contains("previous terminal backup is missing"));
 
-        // Re-open key — restore writes through register_termhost_with
         let startup = hkcu.open_subkey_with_flags(STARTUP_KEY, KEY_READ).unwrap();
         let console: String = startup.get_value(DELEGATION_CONSOLE).unwrap();
-        assert_eq!(console, "{00000000-0000-0000-0000-000000000000}");
-
-        cleanup_backup_values();
+        let terminal: String = startup.get_value(DELEGATION_TERMINAL).unwrap();
+        assert_eq!(console, crate::WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID);
+        assert_eq!(terminal, crate::WEZTERM_TERMHOST_TERMINAL_CLSID);
+        assert!(startup.get_value::<String, _>(LAST_CONSOLE).is_err());
+        assert!(startup.get_value::<String, _>(LAST_TERMINAL).is_err());
     }
 
     /// Verify clear_delegation_backup removes both values.
