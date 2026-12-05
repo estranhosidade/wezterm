@@ -2,19 +2,43 @@ pub struct EnableCommand {}
 
 impl EnableCommand {
     pub fn run() -> anyhow::Result<()> {
+        // Fail before touching the Registry if the runtime payload is incomplete.
+        // Enabling without these binaries can make delegated consoles fail to
+        // start (STATUS_DLL_INIT_FAILED / 0xc0000142).
+        let openconsole = crate::resolve_bundled_openconsole_path()
+            .filter(|path| path.is_file())
+            .ok_or_else(|| anyhow::anyhow!(
+                "bundled OpenConsole.exe is missing; reinstall or rebuild the complete Windows package"
+            ))?;
+        let proxy_stub = crate::resolve_proxy_stub_dll_path()
+            .filter(|path| path.is_file())
+            .ok_or_else(|| anyhow::anyhow!(
+                "OpenConsoleProxy.dll is missing; refusing to enable without the COM proxy/stub runtime"
+            ))?;
+
+        // Capture the previous values before writing any COM or delegation data.
+        // Partial pre-existing Delegation state is an error, not an empty default.
         crate::registration::capture_delegation_backup()?;
+
         register_local_server_for_unpackaged()?;
-        register_openconsole_fallback();
-        register_proxy_stub_per_user();
+        crate::register_openconsole_fallback()
+            .map_err(|e| anyhow::anyhow!("registering bundled OpenConsole fallback: {e:#}"))?;
+        crate::register_proxy_stub_per_user(&proxy_stub)
+            .map_err(|e| anyhow::anyhow!("registering OpenConsole proxy/stub: {e:#}"))?;
         crate::register_termhost()?;
+
         println!(
             "WezTerm is now the Windows default terminal.\n\
              \n\
              Terminal CLSID : {}\n\
-             Console CLSID  : {} (Microsoft OpenConsole.exe; bundled copy registered as fallback)\n\
+             Console CLSID  : {} (bundled OpenConsole fallback)\n\
+             OpenConsole    : {}\n\
+             Proxy/stub     : {}\n\
              Registry key   : HKCU\\Console\\%%Startup\\DelegationConsole, DelegationTerminal",
             crate::WEZTERM_TERMHOST_TERMINAL_CLSID,
-            crate::WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID
+            crate::WEZTERM_TERMHOST_FALLBACK_CONSOLE_CLSID,
+            openconsole.display(),
+            proxy_stub.display()
         );
         println!(
             "\nRegistered HKCU\\Software\\Classes\\CLSID\\{}\\LocalServer32 -> wezterm-gui.exe.",
@@ -40,9 +64,27 @@ fn register_local_server_for_clsid(clsid: &str, exe_path: &std::path::Path) -> a
     let key_path = crate::registration::clsid_registry_path(clsid);
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu
+    let (key, disposition) = hkcu
         .create_subkey(&key_path)
         .map_err(|e| anyhow::anyhow!("creating HKCU\\{}: {}", key_path, e))?;
+
+    // This CLSID is reserved for WezTerm. Never claim an existing key merely
+    // because its server path is missing or stale; it may belong to another app.
+    if disposition != REG_CREATED_NEW_KEY && !crate::key_is_wezterm_owned(&key) {
+        let existing = crate::registration::read_local_server_exe(&hkcu, clsid)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<missing or unreadable LocalServer32>".to_string());
+        return Err(anyhow::anyhow!(
+            "CLSID {} already exists in HKCU and is not marked WezTerm-owned ({}); refusing to overwrite it",
+            clsid,
+            existing
+        ));
+    }
+
+    // Mark only a new key or a positively identified WezTerm key.
+    // If a later write fails, disable can still recognize the partial entry.
+    key.set_value(crate::WEZTERM_OWNED_VALUE, &1u32)
+        .map_err(|e| anyhow::anyhow!("writing WezTermOwned marker: {}", e))?;
     key.set_value("", &"WezTerm Default Terminal Handoff")
         .map_err(|e| anyhow::anyhow!("writing default value: {}", e))?;
 
@@ -53,42 +95,8 @@ fn register_local_server_for_clsid(clsid: &str, exe_path: &std::path::Path) -> a
     local_server
         .set_value("", &cmd_line)
         .map_err(|e| anyhow::anyhow!("writing LocalServer32 value: {}", e))?;
-    key.set_value(crate::WEZTERM_OWNED_VALUE, &1u32)
-        .map_err(|e| anyhow::anyhow!("writing WezTermOwned marker: {}", e))?;
 
     Ok(())
-}
-
-fn register_openconsole_fallback() {
-    if let Err(e) = crate::register_openconsole_fallback() {
-        eprintln!("warning: OpenConsole fallback registration skipped: {}", e);
-    } else if crate::resolve_bundled_openconsole_path().is_none() {
-        eprintln!(
-            "warning: bundled OpenConsole.exe not found. \
-                 Console launches will crash with 0xc0000142 until \
-                 OpenConsole.exe is available next to wezterm-gui.exe."
-        );
-    }
-}
-
-fn register_proxy_stub_per_user() {
-    if let Some(dll) = crate::resolve_proxy_stub_dll_path() {
-        if let Err(e) = crate::register_proxy_stub_per_user(&dll) {
-            eprintln!("warning: proxy/stub registration skipped: {}", e);
-        }
-    } else if !crate::is_wt_installed() {
-        eprintln!(
-            "note: proxy/stub DLL not found next to wezterm-gui.exe; \
-                 skipping per-user registration. The DLL is bundled in \
-                 assets/windows/conhost/ and copied by the build."
-        );
-    } else {
-        eprintln!(
-            "note: proxy/stub DLL not found; relying on Windows Terminal's \
-             MSIX-packaged proxy stub. If defterm does not work, install \
-             OpenConsoleProxy.dll next to wezterm-gui.exe."
-        );
-    }
 }
 
 #[cfg(test)]
